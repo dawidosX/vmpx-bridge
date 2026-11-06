@@ -14,12 +14,13 @@ const here = dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MINT = "GjSYfUZueEiH7pjP6df1aJimEBzDZKdJbP17akxjCBzj";
 
-function fakeRpc({ deployBlock, mintAuthority = MINT }) {
+function fakeRpc({ deployBlock, mintAuthority = MINT, noSlot = false }) {
   const now = () => Math.floor(Date.now() / 1000);
   const answer = (method, params) => {
     switch (method) {
       case "eth_chainId": return "0xaa36a7";
       case "getGenesisHash": return "Genesis1111111111111111111111111111111111111";
+      case "getSlot": if (noSlot) throw new Error("node is behind"); return 901;
       case "eth_getCode": return parseInt(params[1], 16) >= deployBlock ? "0x6080" : "0x";
       case "eth_getBlockByNumber": return { number: "0x" + (deployBlock + 500).toString(16), timestamp: "0x" + (now() - 60).toString(16) };
       case "eth_blockNumber": return "0x" + (deployBlock + 510).toString(16);
@@ -34,24 +35,28 @@ function fakeRpc({ deployBlock, mintAuthority = MINT }) {
   return http.createServer((req, res) => {
     let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => {
       const { method, params } = JSON.parse(b);
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: answer(method, params) }));
+      let body; try { body = { result: answer(method, params) }; } catch (e) { body = { error: { code: -32000, message: e.message } }; }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }));
     });
   });
 }
 
-async function runMonitor({ fromBlock, deployBlock, seedState, ms = 3500, mintAuthority, stateFile: sf }) {
+async function runMonitor({ fromBlock, deployBlock, seedState, ms = 3500, mintAuthority, stateFile: sf, rpc2NoSlot = false, extraEnv = {} }) {
   const srv = fakeRpc({ deployBlock, mintAuthority });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const rpc = `http://127.0.0.1:${srv.address().port}`;
+  const srv2 = rpc2NoSlot ? fakeRpc({ deployBlock, mintAuthority, noSlot: true }) : null;
+  if (srv2) await new Promise((r) => srv2.listen(0, "127.0.0.1", r));
+  const rpc2 = srv2 ? `http://127.0.0.1:${srv2.address().port}` : rpc;
   const dir = mkdtempSync(join(tmpdir(), "mon-")), stateFile = sf || join(dir, "ev.json"), actFile = join(dir, "activity.json");
   writeFileSync(actFile, JSON.stringify({ updated: Math.floor(Date.now() / 1000), index: { complete: true }, items: [] }));
   if (seedState) writeFileSync(stateFile, JSON.stringify(seedState));
   const port = 9800 + Math.floor(Math.random() * 90);
   let out = "";
   const child = spawn(process.execPath, [join(here, "../src/monitor.mjs")], { env: { ...process.env,
-    ETH_RPC: rpc, LOGS_RPC: rpc, ETH_LOGS_RPC2: rpc, X1_RPC: rpc, X1_RPC2: rpc, ACTIVITY: actFile, LOCKBOX: "0x" + "11".repeat(20), TOKEN: "0x" + "22".repeat(20), ETH_MAILBOX: "0x" + "33".repeat(20),
+    ETH_RPC: rpc, LOGS_RPC: rpc, ETH_LOGS_RPC2: rpc, X1_RPC: rpc, X1_RPC2: rpc2, ACTIVITY: actFile, LOCKBOX: "0x" + "11".repeat(20), TOKEN: "0x" + "22".repeat(20), ETH_MAILBOX: "0x" + "33".repeat(20),
     X1_MAILBOX: "74gG4yHE7DV4dU51GHrdX2z4BwtfuYQanSMizBTEjUk", X1_PROGRAM: "8hA1rhuAuCr1HaWP9x66Ptua9gpqK5jS39LhmN4h41fR", X1_MINT: MINT,
-    ETH_DOMAIN: "11155111", X1_DOMAIN: "1479626325", FROM_BLOCK: String(fromBlock), STATE_FILE: stateFile, POLL_SEC: "1", PORT: String(port) } });
+    ETH_DOMAIN: "11155111", X1_DOMAIN: "1479626325", FROM_BLOCK: String(fromBlock), STATE_FILE: stateFile, POLL_SEC: "1", PORT: String(port), ...extraEnv } });
   child.stdout.on("data", (d) => (out += d)); child.stderr.on("data", (d) => (out += d));
   try {
     await sleep(ms);
@@ -59,7 +64,7 @@ async function runMonitor({ fromBlock, deployBlock, seedState, ms = 3500, mintAu
     await sleep(150);   // the tick line printed before that answer may reach this pipe a moment later
     const v = (k) => Number((m.match(new RegExp(`^${k} (\\S+)`, "m")) || [])[1]);
     return { v, out, state: existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : null };
-  } finally { child.kill(); srv.close(); }
+  } finally { child.kill(); srv.close(); if (srv2) srv2.close(); }
 }
 
 test("healthy, empty bridge: OK, evidence ok, state written with the configuration fingerprint", async () => {
@@ -68,6 +73,15 @@ test("healthy, empty bridge: OK, evidence ok, state written with the configurati
   const fp = JSON.parse(state.fingerprint);
   assert.equal(fp.chainId, 11155111); assert.equal(fp.fromBlock, 1000); assert.equal(fp.genesis, "Genesis1111111111111111111111111111111111111");
   assert.equal(state.ethDispatchTo, 1500);
+});
+
+test("6 Nov: X1_RPC2 not answering for longer than X1_RPC2_WARN_S turns an otherwise OK result into WARN", async () => {
+  const ok = await runMonitor({ fromBlock: 1000, deployBlock: 1000, extraEnv: { X1_RPC2_WARN_S: "1" } });
+  assert.equal(ok.v("vmpx_bridge_severity"), 0, ok.out); assert.equal(ok.v("vmpx_bridge_x1_rpc2_down_seconds"), 0);
+  const { v, out } = await runMonitor({ fromBlock: 1000, deployBlock: 1000, rpc2NoSlot: true, extraEnv: { X1_RPC2_WARN_S: "1" } });
+  assert.equal(v("vmpx_bridge_severity"), 1, out); assert.ok(v("vmpx_bridge_x1_rpc2_down_seconds") >= 2, out);
+  assert.equal(v("vmpx_bridge_evidence_ok"), 1, "the evidence itself is not touched");
+  assert.match(out, /WARN tick=\d+ .*X1_RPC2 not responding for \d+ s \(.*node is behind/);
 });
 
 test("a state from another configuration (FROM_BLOCK changed) is discarded and rebuilt", async () => {

@@ -6,7 +6,7 @@ import { DEFAULTS, PRIO, parseMetrics, checkMetrics, conditions, pauseEvent, eve
 const T = 1_800_000_000;
 const ok = (o = {}) => ({ vmpx_bridge_severity: 0, vmpx_bridge_last_result_timestamp: T - 10, vmpx_bridge_unknown_seconds: 0,
   vmpx_bridge_evidence_unknown_seconds: 0, vmpx_bridge_evidence_sources_diverged: 0, vmpx_bridge_evidence_critical: 0,
-  vmpx_bridge_balance_alarm: 0, vmpx_bridge_balance_stale: 0, vmpx_bridge_balance_observed_age_seconds: 20, vmpx_bridge_balance_shortfall_seconds: 0, ...o });
+  vmpx_bridge_balance_alarm: 0, vmpx_bridge_balance_stale: 0, vmpx_bridge_balance_observed_age_seconds: 20, vmpx_bridge_balance_shortfall_seconds: 0, vmpx_bridge_x1_rpc2_down_seconds: 0, ...o });
 const keys = (c) => c.filter((x) => !x.hold).map((x) => x.key).sort();
 const iso = (t) => new Date(t * 1000).toISOString().replace(/\.\d+Z$/, "Z");
 // delivery: everything queued is sent (the runner does this within the budgets)
@@ -27,6 +27,14 @@ test("conditions: metrics unreachable or stale result -> stale", () => {
   assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_last_result_timestamp: T - 301 }), now: T })), ["stale"]);
   assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_last_result_timestamp: T - 299 }), now: T })), []);
   assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_last_result_timestamp: 0 }), now: T })), ["stale"]);
+});
+
+test("conditions: second X1 source down > 10 min, held when the metric is absent", () => {
+  assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_x1_rpc2_down_seconds: 600 }), now: T })), []);
+  const c = conditions({ metrics: ok({ vmpx_bridge_x1_rpc2_down_seconds: 601 }), now: T }).filter((x) => x.key === "x1rpc2");
+  assert.equal(c.length, 1); assert.ok(!c[0].hold); assert.match(c[0].text, /X1→ETH stoi/);
+  const m = ok(); delete m.vmpx_bridge_x1_rpc2_down_seconds;
+  assert.deepEqual(conditions({ metrics: m, now: T }).filter((x) => x.key === "x1rpc2"), [{ key: "x1rpc2", hold: true }]);
 });
 
 test("conditions: UNKNOWN > 10 min from either metric, diverged, critical", () => {

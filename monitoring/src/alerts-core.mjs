@@ -13,6 +13,7 @@
 export const DEFAULTS = {
   staleSec: 300,       // no finished monitor tick for this long (or metrics unreachable)
   unknownSec: 600,     // evidence unknown for this long
+  x1Rpc2DownSec: 600,  // the second X1 source (X1_RPC2) not answering for this long
   divergedForSec: 120, // two log sources disagree for this long
   unreachableForSec: 120, // metrics endpoint failing / unreadable for this long (a monitor restart is not an alarm)
   repeatSec: 3600,     // repeat an active alarm at most this often
@@ -88,6 +89,11 @@ export function conditions({ metrics, metricsError, balances = [], journalError,
     if (age > cfg.staleSec) out.push({ key: "stale", name: "brak świeżego wyniku monitora", forSec: 0, text: `Monitor: brak świeżego wyniku od ${res ? fmtDur(age) : "startu"}. Auto-pauza nie działa, dopóki wynik nie wróci.` });
     const unk = Math.max(metrics.vmpx_bridge_unknown_seconds, metrics.vmpx_bridge_evidence_unknown_seconds);
     if (unk > cfg.unknownSec) out.push({ key: "unknown", name: "UNKNOWN > 10 min", forSec: 0, text: `Monitor: stan UNKNOWN od ${fmtDur(unk)} (dowody niepełne). Sprawdź log monitora.` });
+    // 6 Nov 2026: absent (older monitor) = unknown, held; present = alarm above the limit, even with no new messages
+    const r2 = metrics.vmpx_bridge_x1_rpc2_down_seconds;
+    if (r2 === undefined) out.push({ key: "x1rpc2", hold: true });
+    else if (r2 > cfg.x1Rpc2DownSec) out.push({ key: "x1rpc2", name: "drugie źródło X1 nie odpowiada", forSec: 0,
+      text: `Monitor: drugie źródło X1 (X1_RPC2) nie odpowiada od ${fmtDur(r2)}. Nowe wiadomości nie zostaną potwierdzone, a walidatory Hyperlane nie podpisują: X1→ETH stoi.` });
     // R10-02: both are COUNTS (messages), any positive value is the condition
     const div = metrics.vmpx_bridge_evidence_sources_diverged, crit = metrics.vmpx_bridge_evidence_critical;
     const hasEv = EVIDENCE_METRICS.every((k) => k in metrics);
