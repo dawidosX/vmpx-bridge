@@ -92,8 +92,8 @@ export function conditions({ metrics, metricsError, balances = [], journalError,
     // 6 Nov 2026: absent (older monitor) = unknown, held; present = alarm above the limit, even with no new messages
     const r2 = metrics.vmpx_bridge_x1_rpc2_down_seconds;
     if (r2 === undefined) out.push({ key: "x1rpc2", hold: true });
-    else if (r2 > cfg.x1Rpc2DownSec) out.push({ key: "x1rpc2", name: "drugie źródło X1 nie odpowiada", forSec: 0,
-      text: `Monitor: drugie źródło X1 (X1_RPC2) nie odpowiada od ${fmtDur(r2)}. Nowe wiadomości nie zostaną potwierdzone, a walidatory Hyperlane nie podpisują: X1→ETH stoi.` });
+    else if (r2 > cfg.x1Rpc2DownSec) out.push({ key: "x1rpc2", name: "drugie źródło X1 niezdrowe", forSec: 0,
+      text: `Monitor: drugie źródło X1 (X1_RPC2) nie odpowiada albo jest w tyle od ${fmtDur(r2)}. Nowe wiadomości nie zostaną potwierdzone, a walidatory Hyperlane nie podpisują: X1→ETH stoi.` });
     // R10-02: both are COUNTS (messages), any positive value is the condition
     const div = metrics.vmpx_bridge_evidence_sources_diverged, crit = metrics.vmpx_bridge_evidence_critical;
     const hasEv = EVIDENCE_METRICS.every((k) => k in metrics);

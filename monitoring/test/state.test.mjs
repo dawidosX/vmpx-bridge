@@ -14,13 +14,13 @@ const here = dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MINT = "GjSYfUZueEiH7pjP6df1aJimEBzDZKdJbP17akxjCBzj";
 
-function fakeRpc({ deployBlock, mintAuthority = MINT, noSlot = false }) {
+function fakeRpc({ deployBlock, mintAuthority = MINT, noSlot = false, slot = 901 }) {
   const now = () => Math.floor(Date.now() / 1000);
   const answer = (method, params) => {
     switch (method) {
       case "eth_chainId": return "0xaa36a7";
       case "getGenesisHash": return "Genesis1111111111111111111111111111111111111";
-      case "getSlot": if (noSlot) throw new Error("node is behind"); return 901;
+      case "getSlot": if (noSlot) throw new Error("node is behind"); return slot;
       case "eth_getCode": return parseInt(params[1], 16) >= deployBlock ? "0x6080" : "0x";
       case "eth_getBlockByNumber": return { number: "0x" + (deployBlock + 500).toString(16), timestamp: "0x" + (now() - 60).toString(16) };
       case "eth_blockNumber": return "0x" + (deployBlock + 510).toString(16);
@@ -41,11 +41,11 @@ function fakeRpc({ deployBlock, mintAuthority = MINT, noSlot = false }) {
   });
 }
 
-async function runMonitor({ fromBlock, deployBlock, seedState, ms = 3500, mintAuthority, stateFile: sf, rpc2NoSlot = false, extraEnv = {} }) {
+async function runMonitor({ fromBlock, deployBlock, seedState, ms = 3500, mintAuthority, stateFile: sf, rpc2NoSlot = false, rpc2Slot = 0, extraEnv = {} }) {
   const srv = fakeRpc({ deployBlock, mintAuthority });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const rpc = `http://127.0.0.1:${srv.address().port}`;
-  const srv2 = rpc2NoSlot ? fakeRpc({ deployBlock, mintAuthority, noSlot: true }) : null;
+  const srv2 = rpc2NoSlot || rpc2Slot ? fakeRpc({ deployBlock, mintAuthority, noSlot: rpc2NoSlot, slot: rpc2Slot || 901 }) : null;
   if (srv2) await new Promise((r) => srv2.listen(0, "127.0.0.1", r));
   const rpc2 = srv2 ? `http://127.0.0.1:${srv2.address().port}` : rpc;
   const dir = mkdtempSync(join(tmpdir(), "mon-")), stateFile = sf || join(dir, "ev.json"), actFile = join(dir, "activity.json");
@@ -81,7 +81,15 @@ test("6 Nov: X1_RPC2 not answering for longer than X1_RPC2_WARN_S turns an other
   const { v, out } = await runMonitor({ fromBlock: 1000, deployBlock: 1000, rpc2NoSlot: true, extraEnv: { X1_RPC2_WARN_S: "1" } });
   assert.equal(v("vmpx_bridge_severity"), 1, out); assert.ok(v("vmpx_bridge_x1_rpc2_down_seconds") >= 2, out);
   assert.equal(v("vmpx_bridge_evidence_ok"), 1, "the evidence itself is not touched");
-  assert.match(out, /WARN tick=\d+ .*X1_RPC2 not responding for \d+ s \(.*node is behind/);
+  assert.match(out, /WARN tick=\d+ .*X1_RPC2 unhealthy for \d+ s \(.*node is behind/);
+});
+
+test("10 Nov: X1_RPC2 answering with a slot more than 300 behind X1_RPC is unhealthy (WARN); 300 behind is still fine", async () => {
+  const near = await runMonitor({ fromBlock: 1000, deployBlock: 1000, rpc2Slot: 601, extraEnv: { X1_RPC2_WARN_S: "1" } });
+  assert.equal(near.v("vmpx_bridge_severity"), 0, near.out); assert.equal(near.v("vmpx_bridge_x1_rpc2_down_seconds"), 0);
+  const { v, out } = await runMonitor({ fromBlock: 1000, deployBlock: 1000, rpc2Slot: 600, extraEnv: { X1_RPC2_WARN_S: "1" } });
+  assert.equal(v("vmpx_bridge_severity"), 1, out); assert.ok(v("vmpx_bridge_x1_rpc2_down_seconds") >= 2, out);
+  assert.match(out, /WARN tick=\d+ .*X1_RPC2 unhealthy for \d+ s \(301 slots behind X1_RPC \(slot 600, limit 300\)\)/);
 });
 
 test("a state from another configuration (FROM_BLOCK changed) is discarded and rebuilt", async () => {

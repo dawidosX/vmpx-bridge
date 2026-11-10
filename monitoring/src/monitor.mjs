@@ -4,7 +4,7 @@
 // Env: ETH_RPC, LOGS_RPC (keeps logs back to FROM_BLOCK; default ETH_RPC), ETH_LOGS_RPC2 (an INDEPENDENT provider with
 //   logs back to FROM_BLOCK: scans the lockbox logs on its own and confirms candidates; without it -> UNKNOWN),
 //   LOCKBOX, TOKEN, ETH_MAILBOX, ETH_DOMAIN (= chain ID), FROM_BLOCK (lockbox deployment block), X1_RPC,
-//   X1_RPC2 (an independent X1 RPC, e.g. a local non-voting node; X1_RPC2_WARN_S, default 600: down that long -> WARN), X1_MINT, X1_MAILBOX, X1_PROGRAM, X1_DOMAIN,
+//   X1_RPC2 (an independent X1 RPC, e.g. a local non-voting node; X1_RPC2_WARN_S, default 600: not answering or more than X1_RPC2_MAX_LAG_SLOTS (300) behind X1_RPC that long -> WARN), X1_MINT, X1_MAILBOX, X1_PROGRAM, X1_DOMAIN,
 //   ACTIVITY (URL or file of activity.json), ACTIVITY_MAX_AGE (s, 300), POLL_SEC (30),
 //   STATE_FILE (evidence cache, default $STATE_DIRECTORY/evidence.json or ./evidence.json),
 //   RPC_TIMEOUT_S (15), MINT_BUDGET_S (30), EVIDENCE_BUDGET_S (180), BALANCE_BUDGET_S (60): R7-01, one budget per task
@@ -192,8 +192,10 @@ let startedAt = 0, running = false, resultAt = 0, readOkAt = 0, lastOkAt = 0, cr
 let evidenceOkAt = 0, evidenceBadSince = 0;
 // 6 Nov 2026: X1_RPC2 is read only to confirm NEW messages, so a dead second source left the result OK for hours while
 // the Hyperlane validators (which need all their X1 RPCs to agree) signed nothing and X1->ETH stalled. Every tick now
-// probes it (genesis must equal X1_RPC's, then a finalized slot); down for more than X1_RPC2_WARN_S -> at least WARN.
+// probes it (genesis must equal X1_RPC's, then a finalized slot not far behind X1_RPC's); unhealthy for more than
+// X1_RPC2_WARN_S -> at least WARN.
 const X1_RPC2_WARN_S = Number(env.X1_RPC2_WARN_S || 600);
+const X1_RPC2_MAX_LAG = Number(env.X1_RPC2_MAX_LAG_SLOTS || 300);
 let x1Rpc2OkAt = Date.now(), x1Rpc2Err = "", x1Genesis = null;
 async function probeX1Rpc2() {
   if (!env.X1_RPC2) return;
@@ -201,7 +203,11 @@ async function probeX1Rpc2() {
   try {
     const g = await jrpc(env.X1_RPC2, "getGenesisHash", []);
     if (g !== x1Genesis) throw new Error(`genesis ${g} is not X1_RPC's ${x1Genesis}`);
-    await jrpc(env.X1_RPC2, "getSlot", [{ commitment: "finalized" }]);
+    const s2 = await jrpc(env.X1_RPC2, "getSlot", [{ commitment: "finalized" }]);
+    // 10 Nov 2026: a node that answers with an OLD slot is not a healthy source (a stuck node answered for 3 days,
+    // getHealth "ok" included). Compared with X1_RPC; when X1_RPC itself fails here, only the answer is required.
+    let s1 = null; try { s1 = await jrpc(env.X1_RPC, "getSlot", [{ commitment: "finalized" }]); } catch { /* not X1_RPC2's fault */ }
+    if (s1 !== null && s1 - s2 > X1_RPC2_MAX_LAG) throw new Error(`${s1 - s2} slots behind X1_RPC (slot ${s2}, limit ${X1_RPC2_MAX_LAG})`);
     x1Rpc2OkAt = Date.now(); x1Rpc2Err = "";
   } catch (e) { x1Rpc2Err = e.message || String(e); }
 }
@@ -219,7 +225,7 @@ async function poll() {
   await probe;
   const r2 = x1Rpc2DownSec();
   if (r2 > X1_RPC2_WARN_S && last.severity === "OK")
-    last = { ...last, severity: "WARN", reasons: [...(last.reasons || []), `X1_RPC2 not responding for ${r2} s (${x1Rpc2Err}): new messages can not be confirmed, X1->ETH validators do not sign`] };
+    last = { ...last, severity: "WARN", reasons: [...(last.reasons || []), `X1_RPC2 unhealthy for ${r2} s (${x1Rpc2Err}): new messages can not be confirmed, X1->ETH validators do not sign`] };
   // R8-01: the result and its timestamps are published FIRST; nothing below may wait on the disk
   resultAt = Date.now();
   if (last.readOk) readOkAt = resultAt; else pollErrors++;
