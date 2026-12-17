@@ -102,7 +102,7 @@ async function escalate(m) {
   if (OPS) {
     try {
       const r = await fetch(OPS.url, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(15000),
-        body: JSON.stringify({ chat_id: OPS.chat, text: `[W7 most] ${m.esc === "alarm" ? "⏫ ESKALACJA (alarm mostu bez reakcji > 6 h)" : "✅ eskalacja zakończona"}: ${text}`.slice(0, 4000), disable_web_page_preview: true }) });
+        body: JSON.stringify({ chat_id: OPS.chat, text: `[${LABEL}] ${m.esc === "alarm" ? "⏫ ESKALACJA (alarm mostu bez reakcji > 6 h)" : "✅ eskalacja zakończona"}: ${text}`.slice(0, 4000), disable_web_page_preview: true }) });
       const j = await r.json().catch(() => null);
       log(`escalation ${m.esc} -> server-room bot: ${j?.ok === true ? "ok" : `failed http ${r.status}`}`);
     } catch (e) { log(`escalation ${m.esc} -> server-room bot: transport error ${errorCode(e)}`); }
