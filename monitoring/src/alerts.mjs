@@ -94,25 +94,42 @@ const OPS = (() => {
 })();
 const HCE = (() => {
   const u = optionalKv("hc-escalation")?.HC_ESC_URL;
-  if (!u || !/^https:\/\/hc-ping\.com\/[0-9a-f-]{36}$/.test(u)) return null;
+  // https://hc-ping.com/<uuid>; http only for 127.0.0.1 (tests), the same rule as TELEGRAM_API
+  if (!u || !/^(https:\/\/hc-ping\.com|http:\/\/127\.0\.0\.1:\d+)\/[0-9a-f-]{36}$/.test(u)) return null;
   secrets.push(u); return u;
 })();
-async function escalate(m) {
-  const text = m.text.split("\n")[0];
+async function escalate(m) {   // returns { ops, hc }: true = delivered, false = failed, null = not configured
+  const text = m.text.split("\n")[0]; const res = { ops: null, hc: null };
   if (OPS) {
     try {
       const r = await fetch(OPS.url, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(15000),
         body: JSON.stringify({ chat_id: OPS.chat, text: `[${LABEL}] ${m.esc === "alarm" ? "⏫ ESKALACJA (alarm mostu bez reakcji > 6 h)" : "✅ eskalacja zakończona"}: ${text}`.slice(0, 4000), disable_web_page_preview: true }) });
       const j = await r.json().catch(() => null);
-      log(`escalation ${m.esc} -> server-room bot: ${j?.ok === true ? "ok" : `failed http ${r.status}`}`);
-    } catch (e) { log(`escalation ${m.esc} -> server-room bot: transport error ${errorCode(e)}`); }
+      res.ops = j?.ok === true;
+      log(`escalation ${m.esc} -> server-room bot: ${res.ops ? "ok" : `failed http ${r.status}`}`);
+    } catch (e) { res.ops = false; log(`escalation ${m.esc} -> server-room bot: transport error ${errorCode(e)}`); }
   } else log(`escalation ${m.esc}: server-room bot not configured`);
   if (HCE) {
     try {
       const r = await fetch(m.esc === "alarm" ? `${HCE}/fail` : HCE, { method: "POST", body: text.slice(0, 1000), signal: AbortSignal.timeout(15000) });
+      res.hc = r.status === 200;
       log(`escalation ${m.esc} -> healthchecks: http ${r.status}`);
-    } catch (e) { log(`escalation ${m.esc} -> healthchecks: transport error ${errorCode(e)}`); }
+    } catch (e) { res.hc = false; log(`escalation ${m.esc} -> healthchecks: transport error ${errorCode(e)}`); }
   } else log(`escalation ${m.esc}: healthchecks not configured`);
+  return res;
+}
+
+// --test-escalation: one test message through the REAL escalation path (server-room bot and Healthchecks /fail, then
+// the success ping). No state file, no queue, no alarm condition is read or written. Exit 0 only when both paths are
+// configured and every send succeeded. Run with the unit's credentials (systemd-run with the same User, EnvironmentFile
+// and LoadCredential lines as the service), otherwise both paths report "not configured".
+if (process.argv.includes("--test-escalation")) {
+  const ts = `${new Date().toISOString().slice(0, 19).replace("T", " ")} UTC`;
+  const a = await escalate({ esc: "alarm", text: `[${LABEL}] 🧪 TEST ESKALACJI ${ts}: tak wygląda alarm mostu trwający ponad ${Math.round(cfg.escalateSec / 3600)} h. To tylko test.` });
+  await new Promise((r) => setTimeout(r, Number(env.TEST_ESCALATION_GAP_MS ?? 5000)));
+  const b = await escalate({ esc: "ok", text: `[${LABEL}] 🧪 TEST ESKALACJI ${ts}: koniec testu.` });
+  const good = [a.ops, a.hc, b.ops, b.hc].every((x) => x === true);
+  log(good ? "test escalation sent" : "test escalation FAILED or not configured"); process.exit(good ? 0 : 1);
 }
 
 if (process.argv.includes("--test")) {

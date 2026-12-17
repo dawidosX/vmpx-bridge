@@ -13,6 +13,7 @@ import { newState } from "../src/alerts-core.mjs";
 const ALERTS = join(dirname(fileURLToPath(import.meta.url)), "../src/alerts.mjs");
 const TOKEN = "987654321:ZZsecretTOKENpartXXyyWWvvUUttSSrrQQpp";
 const SECRET = TOKEN.split(":")[1];
+const HC_UUID = "11111111-2222-3333-4444-555555555555";
 const now = () => Math.floor(Date.now() / 1000);
 const iso = (t, ms = "") => new Date(t * 1000).toISOString().replace(/\.\d+Z$/, `${ms}Z`);
 
@@ -49,6 +50,7 @@ before(async () => {
     req.on("data", (d) => { body += d; });
     req.on("end", () => {
       if (req.url === "/metrics") { res.writeHead(srv.metrics.status, { "content-type": "text/plain" }).end(srv.metrics.body); return; }
+      if (req.url.startsWith(`/${HC_UUID}`)) { srv.hc.push(req.url.slice(HC_UUID.length + 1) || "/"); res.writeHead(srv.hcStatus || 200).end("OK"); return; }
       if (req.url !== `/bot${TOKEN}/sendMessage`) { res.writeHead(404).end(); return; }
       if (srv.tg === "html") { res.writeHead(200, { "content-type": "text/html" }).end("<html>oops</html>"); return; }
       if (srv.tg === "401") { res.writeHead(401, { "content-type": "application/json" }).end('{"ok":false,"error_code":401,"description":"Unauthorized"}'); return; }
@@ -299,4 +301,26 @@ test("R10-07: invalid endpoint or token refuses to start; transport errors are c
   take();
   r = await runAlerts(c, { args: ["--test"] }); assert.equal(r.code, 0); assert.match(take()[0], /Test usługi alarmów/);
   noToken(readFileSync(c.state, "utf8"));
+});
+
+test("--test-escalation: one test message through the real escalation path; exit 0 only when both paths are configured and succeed", async () => {
+  const c = setup("testesc"); srv.hc = []; srv.hcStatus = 200; take();
+  const cred = join(c.d, "cred"); mkdirSync(cred);
+  const run = () => runAlerts(c, { args: ["--test-escalation"], extra: { CREDENTIALS_DIRECTORY: cred, TEST_ESCALATION_GAP_MS: "0" } });
+  // nothing configured: nothing sent anywhere, exit 1
+  let r = await run();
+  assert.equal(r.code, 1, r.out); assert.match(r.out, /server-room bot not configured/); assert.match(r.out, /healthchecks not configured/);
+  assert.deepEqual(take(), []); assert.deepEqual(srv.hc, []);
+  // both configured: alarm + end to the server-room chat, /fail then the success ping; no state file, nothing in the main queue
+  writeFileSync(join(cred, "telegram-ops"), `OPS_TELEGRAM_BOT_TOKEN=${TOKEN}\nOPS_TELEGRAM_CHAT_ID=-100999\n`, { mode: 0o600 });
+  writeFileSync(join(cred, "hc-escalation"), `HC_ESC_URL=http://127.0.0.1:${port}/${HC_UUID}\n`, { mode: 0o600 });
+  r = await run();
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /test escalation sent/); noToken(r.out); assert.ok(!r.out.includes(HC_UUID), "check URL in output");
+  const sent = take();
+  assert.equal(sent.length, 2); assert.match(sent[0], /ESKALACJA.*TEST ESKALACJI/s); assert.match(sent[1], /eskalacja zakończona.*koniec testu/s);
+  assert.deepEqual(srv.hc, ["/fail", "/"]); assert.ok(!existsSync(c.state), "state file written by the test mode");
+  // Healthchecks answering 500: exit 1
+  srv.hc = []; srv.hcStatus = 500; r = await run(); take();
+  assert.equal(r.code, 1, r.out); assert.match(r.out, /FAILED or not configured/);
+  srv.hcStatus = 200;
 });
