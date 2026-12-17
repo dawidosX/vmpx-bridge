@@ -37,10 +37,10 @@ test("conditions: second X1 source down > 10 min, held when the metric is absent
   assert.deepEqual(conditions({ metrics: m, now: T }).filter((x) => x.key === "x1rpc2"), [{ key: "x1rpc2", hold: true }]);
 });
 
-test("conditions: UNKNOWN > 10 min from either metric, diverged, critical", () => {
-  assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_unknown_seconds: 600 }), now: T })), []);
-  assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_unknown_seconds: 601 }), now: T })), ["unknown"]);
-  assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_evidence_unknown_seconds: 900 }), now: T })), ["unknown"]);
+test("conditions: UNKNOWN > 20 min (6 Dec 2026, was 10) from either metric, diverged, critical", () => {
+  assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_unknown_seconds: 1200 }), now: T })), []);
+  assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_unknown_seconds: 1201 }), now: T })), ["unknown"]);
+  assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_evidence_unknown_seconds: 1500 }), now: T })), ["unknown"]);
   assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_evidence_sources_diverged: 1 }), now: T })), ["diverged"]);
   assert.deepEqual(keys(conditions({ metrics: ok({ vmpx_bridge_severity: 2 }), now: T })), ["critical"]);
 });
@@ -89,7 +89,7 @@ test("R10-05: empty 200, HTML, a missing field, NaN = unreadable: alarms held, m
   for (const [name, m] of Object.entries(bad)) {
     assert.ok(checkMetrics(m).length > 0, name);
     // an active CRITICAL and UNKNOWN first
-    let r = step(newState(T), { conds: conditions({ metrics: ok({ vmpx_bridge_severity: 2, vmpx_bridge_unknown_seconds: 700 }), now: T }), now: T });
+    let r = step(newState(T), { conds: conditions({ metrics: ok({ vmpx_bridge_severity: 2, vmpx_bridge_unknown_seconds: 1300 }), now: T }), now: T });
     assert.equal(r.messages.length, 2);
     r = step(drain(r.state), { conds: conditions({ metrics: m, now: T + 30 }), now: T + 30 });
     assert.deepEqual(r.messages, [], name);
@@ -112,7 +112,7 @@ test("conditions: low balances; unknown balance is held, a failing read alarms a
 });
 
 test("step: metrics or a balance unreadable keep the alarms (no false back-to-normal); unreachable alarms after 120 s", () => {
-  let r = step(newState(T), { conds: conditions({ metrics: ok({ vmpx_bridge_unknown_seconds: 700 }), now: T,
+  let r = step(newState(T), { conds: conditions({ metrics: ok({ vmpx_bridge_unknown_seconds: 1300 }), now: T,
     balances: [{ label: "bot", unit: "XNT", value: 0.1, min: 1 }] }), now: T });
   assert.equal(r.messages.length, 2);
   r = step(drain(r.state), { conds: conditions({ metrics: null, metricsError: "fetch failed", now: T + 30, balances: [{ label: "bot", unit: "XNT", min: 1 }] }), now: T + 30 });
@@ -410,7 +410,7 @@ test("F-01: shortfall with evidence OK (WARN) fires at once with duration, delta
 });
 
 test("F-01: shortfall during UNKNOWN (and with no evidence metrics) still fires", () => {
-  const c = bal(T, { ...SHORT, vmpx_bridge_severity: 3, vmpx_bridge_unknown_seconds: 700 });
+  const c = bal(T, { ...SHORT, vmpx_bridge_severity: 3, vmpx_bridge_unknown_seconds: 1300 });
   assert.deepEqual(keys(c), ["shortfall", "unknown"]);
   const m = ok({ ...SHORT, vmpx_bridge_severity: 3, vmpx_bridge_evidence_unknown_seconds: 60 });
   delete m.vmpx_bridge_evidence_critical; delete m.vmpx_bridge_evidence_sources_diverged;

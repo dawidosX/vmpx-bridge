@@ -148,8 +148,11 @@ export async function collectEvidence({ eth, eth2, x1, confirm, cfg, state, nowS
       state.ethProcess[id] = { block, time };
     }
   };
+  // 6 Dec 2026: the incremental scan runs only when the finalized head has moved past the cursor (Sepolia finalizes about
+  // every 6.4 min, the tick is 30 s): re-reading the same finalized range every tick only spent the RPC limits. When it
+  // moves, the overlap below the cursor is re-read as before; the full review below is unchanged.
   const pFrom = Math.max(cfg.fromBlock, Math.min(state.ethDispatchTo, state.ethProcessTo) - OVERLAP_BLOCKS + 1);
-  if (fin.number >= pFrom) {
+  if (fin.number >= pFrom && fin.number > Math.min(state.ethDispatchTo, state.ethProcessTo)) {
     await addPrimary(await lockboxLogs(eth, cfg, lockboxW, pFrom, fin.number, check));
     state.ethDispatchTo = state.ethProcessTo = Math.max(state.ethDispatchTo, fin.number);
   }
@@ -160,7 +163,7 @@ export async function collectEvidence({ eth, eth2, x1, confirm, cfg, state, nowS
   if (eth2) {
     fin2 = await eth2.finalized(); check();
     const sFrom = Math.max(cfg.fromBlock, Math.min(e2.dispatchTo, e2.processTo) - OVERLAP_BLOCKS + 1);
-    if (fin2.number >= sFrom) {
+    if (fin2.number >= sFrom && fin2.number > Math.min(e2.dispatchTo, e2.processTo)) {
       const got = await lockboxLogs(eth2, cfg, lockboxW, sFrom, fin2.number, check);
       Object.assign(e2.dispatch, got.dispatch); Object.assign(e2.process, got.process);
       e2.dispatchTo = e2.processTo = Math.max(e2.dispatchTo, fin2.number);
@@ -168,9 +171,9 @@ export async function collectEvidence({ eth, eth2, x1, confirm, cfg, state, nowS
     // R7-02: full review from FROM_BLOCK, a chunk per pass for both sources. When both sources have just read
     // everything from FROM_BLOCK in this pass (an empty state), that read IS the full review: not repeated now.
     if (full.next === null && pFrom === cfg.fromBlock && sFrom === cfg.fromBlock) full.doneAt = now;
-    if (full.next === null && now - full.doneAt >= FULL_SCAN_S) { full.next = cfg.fromBlock; full.target = Math.min(fin.number, fin2.number); }
+    if (full.next === null && now - full.doneAt >= (cfg.fullScanS || FULL_SCAN_S)) { full.next = cfg.fromBlock; full.target = Math.min(fin.number, fin2.number); }
     if (full.next !== null) {
-      const to = Math.min(full.next + FULL_CHUNK - 1, full.target);
+      const to = Math.min(full.next + (cfg.fullChunk || FULL_CHUNK) - 1, full.target);
       await addPrimary(await lockboxLogs(eth, cfg, lockboxW, full.next, to, check));
       const got = await lockboxLogs(eth2, cfg, lockboxW, full.next, to, check);
       Object.assign(e2.dispatch, got.dispatch); Object.assign(e2.process, got.process);

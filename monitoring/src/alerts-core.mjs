@@ -12,7 +12,7 @@
 
 export const DEFAULTS = {
   staleSec: 300,       // no finished monitor tick for this long (or metrics unreachable)
-  unknownSec: 600,     // evidence unknown for this long
+  unknownSec: 1200,    // evidence unknown for this long (6 Dec 2026: 20 min, was 10; public Sepolia RPC limits)
   x1Rpc2DownSec: 600,  // the second X1 source (X1_RPC2) not answering for this long
   divergedForSec: 120, // two log sources disagree for this long
   unreachableForSec: 120, // metrics endpoint failing / unreadable for this long (a monitor restart is not an alarm)
@@ -64,6 +64,8 @@ export function checkMetrics(m) {
   return bad;
 }
 
+const UNKNOWN_WHY_PL = { rate_limit: "limit zapytań publicznego RPC", timeout: "przekroczony czas odpowiedzi RPC", upstream: "błąd po stronie dostawcy RPC",
+  evidence: "problem z dowodami (rozbieżność, niepotwierdzony kandydat albo nierozwiązane wiadomości)", other: "inny błąd" };
 export const fmtDur = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`);
 const fmtTime = (t) => new Date(t * 1000).toISOString().slice(11, 19);
 
@@ -88,7 +90,9 @@ export function conditions({ metrics, metricsError, balances = [], journalError,
     const age = res ? now - res : Infinity;
     if (age > cfg.staleSec) out.push({ key: "stale", name: "brak świeżego wyniku monitora", forSec: 0, text: `Monitor: brak świeżego wyniku od ${res ? fmtDur(age) : "startu"}. Auto-pauza nie działa, dopóki wynik nie wróci.` });
     const unk = Math.max(metrics.vmpx_bridge_unknown_seconds, metrics.vmpx_bridge_evidence_unknown_seconds);
-    if (unk > cfg.unknownSec) out.push({ key: "unknown", name: "UNKNOWN > 10 min", forSec: 0, text: `Monitor: stan UNKNOWN od ${fmtDur(unk)} (dowody niepełne). Sprawdź log monitora.` });
+    // 6 Dec 2026: the monitor says why (vmpx_bridge_unknown_class{class=...} == 1); an older monitor without it: no cause
+    const why = Object.entries(UNKNOWN_WHY_PL).find(([c]) => metrics[`vmpx_bridge_unknown_class{class="${c}"}`] === 1);
+    if (unk > cfg.unknownSec) out.push({ key: "unknown", name: `UNKNOWN > ${fmtDur(cfg.unknownSec)}`, forSec: 0, text: `Monitor: stan UNKNOWN od ${fmtDur(unk)} (dowody niepełne${why ? `; przyczyna: ${why[1]}` : ""}). Sprawdź log monitora.` });
     // 6 Nov 2026: absent (older monitor) = unknown, held; present = alarm above the limit, even with no new messages
     const r2 = metrics.vmpx_bridge_x1_rpc2_down_seconds;
     if (r2 === undefined) out.push({ key: "x1rpc2", hold: true });

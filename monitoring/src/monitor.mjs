@@ -8,6 +8,14 @@
 //   ACTIVITY (URL or file of activity.json), ACTIVITY_MAX_AGE (s, 300), POLL_SEC (30),
 //   STATE_FILE (evidence cache, default $STATE_DIRECTORY/evidence.json or ./evidence.json),
 //   RPC_TIMEOUT_S (15), MINT_BUDGET_S (30), EVIDENCE_BUDGET_S (180), BALANCE_BUDGET_S (60): R7-01, one budget per task
+//   6 Dec 2026 (public RPC limits, rpc.mjs): RPC_RETRIES (3), RPC_RETRY_BASE_MS (1000), RPC_RETRY_MAX_MS (8000): retries of
+//   a read on -32005 / 429 / timeout / upstream errors, backoff with jitter, inside the task budget;
+//   LOGS_RPC_FALLBACK (default ETH_RPC; "" = off): when LOGS_RPC is rate-limited, a SHORT range (<= LOGS_FALLBACK_MAX_BLOCKS,
+//   2000) of the incremental scan is read from it; never the full review or a candidate confirmation, and never when it
+//   is the same provider as LOGS_RPC or ETH_LOGS_RPC2 (the two Ethereum sources stay independent);
+//   FULL_CHUNK_BLOCKS (18000): blocks of the full review per pass (was 50000: the same reads, spread over more ticks);
+//   FULL_SCAN_S (10800): a full review from FROM_BLOCK starts this often (was 3600; on the test deployment 85 % of the ticks during a review
+//   were UNKNOWN on the public RPC limits, step 0 of 6 Dec 2026)
 import http from "node:http";
 import { readFile, open, rename, unlink } from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -15,6 +23,7 @@ import { createMonitor, balanceFreshness } from "./monitor-core.mjs";
 import { createStateWriter } from "./state-writer.mjs";
 import { collectEvidence, newState, T, mailboxAccount, x1DispatchIds, txInstructions, findProcessedMessage, parseMessage } from "./evidence.mjs";
 import { processedMessagePda, b58dec } from "./pda.mjs";
+import { errorClass, withRetry, unknownClass, CLASSES } from "./rpc.mjs";
 
 const env = process.env;
 for (const k of ["ETH_RPC", "LOCKBOX", "TOKEN", "X1_RPC", "X1_MINT", "ACTIVITY", "ETH_MAILBOX", "X1_MAILBOX", "X1_PROGRAM", "ETH_DOMAIN", "X1_DOMAIN", "FROM_BLOCK"])
@@ -24,6 +33,8 @@ const RPC_TIMEOUT = Number(env.RPC_TIMEOUT_S || 15) * 1000;
 const BUDGET = { mint: Number(env.MINT_BUDGET_S || 30) * 1000, evidence: Number(env.EVIDENCE_BUDGET_S || 180) * 1000, balance: Number(env.BALANCE_BUDGET_S || 60) * 1000 };
 const STATE_FILE = env.STATE_FILE || `${env.STATE_DIRECTORY || "."}/evidence.json`;
 const LOGS_RPC = env.LOGS_RPC || env.ETH_RPC;
+const FULL_CHUNK = Number(env.FULL_CHUNK_BLOCKS || 18000);
+const FULL_SCAN = Number(env.FULL_SCAN_S || 10800);
 const cfg = { lockbox: env.LOCKBOX, mailboxEth: env.ETH_MAILBOX, x1Mailbox: env.X1_MAILBOX, x1Program: env.X1_PROGRAM,
   ethDomain: Number(env.ETH_DOMAIN), x1Domain: Number(env.X1_DOMAIN), fromBlock: Number(env.FROM_BLOCK) };
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -34,16 +45,37 @@ const nowSec = () => Math.floor(Date.now() / 1000);
 const als = new AsyncLocalStorage();
 const check = () => { const c = als.getStore(); if (c) c.check(); };
 const rpcSignal = () => { const c = als.getStore(); return c ? AbortSignal.any([c.signal, AbortSignal.timeout(RPC_TIMEOUT)]) : AbortSignal.timeout(RPC_TIMEOUT); };
-async function jrpc(url, method, params) {
+const RETRY = { retries: Number(env.RPC_RETRIES ?? 3), baseMs: Number(env.RPC_RETRY_BASE_MS || 1000), maxMs: Number(env.RPC_RETRY_MAX_MS || 8000) };
+const rpcStats = { retries: Object.fromEntries(CLASSES.map((c) => [c, 0])), logsFallback: 0 };
+// a sleep that ends early (rejects) when the task's budget is spent
+const sleep = (ms) => new Promise((resolve, reject) => {
+  const s = als.getStore()?.signal;
+  if (s?.aborted) return reject(s.reason);
+  const t = setTimeout(() => { s?.removeEventListener("abort", stop); resolve(); }, ms);
+  const stop = () => { clearTimeout(t); reject(s.reason); };
+  s?.addEventListener("abort", stop, { once: true });
+});
+async function jrpcOnce(url, method, params) {
   check();
   const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     signal: rpcSignal() });
-  const j = await r.json();
+  const text = await r.text();
+  let j;
+  try { j = JSON.parse(text); } catch { throw new Error(`${new URL(url).host} ${method}: HTTP ${r.status} (not JSON)`); }   // e.g. a 429 page
   if (j.error) throw new Error(`${new URL(url).host} ${method}: ${JSON.stringify(j.error).slice(0, 160)}`);
   return j.result;
 }
+const jrpc = (url, method, params) => withRetry(() => jrpcOnce(url, method, params), { ...RETRY, sleep, check,
+  onRetry: (cls) => { rpcStats.retries[cls]++; } });
 const hex = (n) => "0x" + n.toString(16);
-const finalizedOf = async (url) => { const b = await jrpc(url, "eth_getBlockByNumber", ["finalized", false]); return { number: parseInt(b.number, 16), timestamp: parseInt(b.timestamp, 16) }; };
+// 6 Dec 2026 (24 Nov: 52 min UNKNOWN "Cannot read properties of undefined (reading 'number')"): a provider may answer a
+// block read with an empty result; that is an upstream error (retried like the others), never a TypeError
+const blockOf = (url, tag) => withRetry(async () => {
+  const b = await jrpcOnce(url, "eth_getBlockByNumber", [tag, false]);
+  if (!b || typeof b.number !== "string" || typeof b.timestamp !== "string") throw new Error(`${new URL(url).host} eth_getBlockByNumber ${tag}: empty answer`);
+  return { number: parseInt(b.number, 16), timestamp: parseInt(b.timestamp, 16) };
+}, { ...RETRY, sleep, check, onRetry: (cls) => { rpcStats.retries[cls]++; } });
+const finalizedOf = (url) => blockOf(url, "finalized");
 async function logsOf(url, address, topics, from, to) {   // chunked; any error fails the whole read (no partial sets)
   const out = [];
   for (let f = from; f <= to; f += 9000) { out.push(...await jrpc(url, "eth_getLogs", [{ address, topics, fromBlock: hex(f), toBlock: hex(Math.min(f + 8999, to)) }])); check(); }
@@ -54,10 +86,25 @@ async function programAccountsOf(url, program) {
   return { slot: r.context.slot, accounts: r.value.map((a) => ({ pubkey: a.pubkey, data: Buffer.from(a.account.data[0], "base64") })) };
 }
 
+const host = (u) => { try { return new URL(u).host; } catch { return ""; } };
+const LOGS_FALLBACK = env.LOGS_RPC_FALLBACK ?? env.ETH_RPC;
+const FALLBACK_MAX = Number(env.LOGS_FALLBACK_MAX_BLOCKS || 2000);
+const fallbackOk = !!LOGS_FALLBACK && host(LOGS_FALLBACK) !== host(LOGS_RPC) && host(LOGS_FALLBACK) !== host(env.ETH_LOGS_RPC2 || "");
 const eth = {
   finalized: () => finalizedOf(env.ETH_RPC),
-  blockTime: async (n) => parseInt((await jrpc(env.ETH_RPC, "eth_getBlockByNumber", [hex(n), false])).timestamp, 16),
-  logs: (address, topics, from, to) => logsOf(LOGS_RPC, address, topics, from, to),
+  blockTime: async (n) => (await blockOf(env.ETH_RPC, hex(n))).timestamp,
+  // 6 Dec 2026: LOGS_RPC first; when it is still rate-limited after its retries, a short incremental range is read from
+  // LOGS_RPC_FALLBACK (another provider than ETH_LOGS_RPC2, so the comparison of the two sources keeps its meaning)
+  logs: async (address, topics, from, to) => {
+    try { return await logsOf(LOGS_RPC, address, topics, from, to); }
+    catch (e) {
+      check();
+      if (!fallbackOk || to - from + 1 > FALLBACK_MAX || errorClass(e) !== "rate_limit") throw e;
+      rpcStats.logsFallback++;
+      console.log(new Date().toISOString(), `LOGS_RPC rate-limited: blocks ${from}-${to} read from ${host(LOGS_FALLBACK)}`);
+      return logsOf(LOGS_FALLBACK, address, topics, from, to);
+    }
+  },
 };
 // R7-02: the second, independent Ethereum source scans on its own (null when not configured -> UNKNOWN)
 const eth2 = env.ETH_LOGS_RPC2 ? { finalized: () => finalizedOf(env.ETH_LOGS_RPC2), logs: (address, topics, from, to) => logsOf(env.ETH_LOGS_RPC2, address, topics, from, to) } : null;
@@ -158,7 +205,7 @@ const tick = createMonitor({
       if (evState) console.log(new Date().toISOString(), "evidence state belongs to another configuration: discarded, full rescan");
       work = newState(cfg.fromBlock, fp);
     }
-    const r = await collectEvidence({ eth, eth2, x1, confirm, cfg, state: work, nowSec, check });
+    const r = await collectEvidence({ eth, eth2, x1, confirm, cfg: { ...cfg, fullChunk: FULL_CHUNK, fullScanS: FULL_SCAN }, state: work, nowSec, check });
     tctx.check();
     pendingState = work;
     return r;
@@ -189,7 +236,8 @@ const tick = createMonitor({
 // budget inside the tick. Separate clocks: started / result / read ok / ok / last confirmed CRITICAL.
 let last = { severity: "UNKNOWN", reasons: ["starting"] };
 let startedAt = 0, running = false, resultAt = 0, readOkAt = 0, lastOkAt = 0, criticalAt = 0, unknownSince = 0, pollErrors = 0;
-let evidenceOkAt = 0, evidenceBadSince = 0;
+let evidenceOkAt = 0, evidenceBadSince = 0, unknownWhy = "";
+const unknownTicks = Object.fromEntries(["evidence", ...CLASSES].map((c) => [c, 0]));
 // 6 Nov 2026: X1_RPC2 is read only to confirm NEW messages, so a dead second source left the result OK for hours while
 // the Hyperlane validators (which need all their X1 RPCs to agree) signed nothing and X1->ETH stalled. Every tick now
 // probes it (genesis must equal X1_RPC's, then a finalized slot not far behind X1_RPC's); unhealthy for more than
@@ -197,16 +245,16 @@ let evidenceOkAt = 0, evidenceBadSince = 0;
 const X1_RPC2_WARN_S = Number(env.X1_RPC2_WARN_S || 600);
 const X1_RPC2_MAX_LAG = Number(env.X1_RPC2_MAX_LAG_SLOTS || 300);
 let x1Rpc2OkAt = Date.now(), x1Rpc2Err = "", x1Genesis = null;
-async function probeX1Rpc2() {
+async function probeX1Rpc2() {   // 6 Dec 2026: single attempts (jrpcOnce): the probe runs outside the task budgets and must not delay the result
   if (!env.X1_RPC2) return;
-  if (!x1Genesis) { try { x1Genesis = await jrpc(env.X1_RPC, "getGenesisHash", []); } catch { return; } }   // X1_RPC down is not X1_RPC2's fault
+  if (!x1Genesis) { try { x1Genesis = await jrpcOnce(env.X1_RPC, "getGenesisHash", []); } catch { return; } }   // X1_RPC down is not X1_RPC2's fault
   try {
-    const g = await jrpc(env.X1_RPC2, "getGenesisHash", []);
+    const g = await jrpcOnce(env.X1_RPC2, "getGenesisHash", []);
     if (g !== x1Genesis) throw new Error(`genesis ${g} is not X1_RPC's ${x1Genesis}`);
-    const s2 = await jrpc(env.X1_RPC2, "getSlot", [{ commitment: "finalized" }]);
+    const s2 = await jrpcOnce(env.X1_RPC2, "getSlot", [{ commitment: "finalized" }]);
     // 10 Nov 2026: a node that answers with an OLD slot is not a healthy source (a stuck node answered for 3 days,
     // getHealth "ok" included). Compared with X1_RPC; when X1_RPC itself fails here, only the answer is required.
-    let s1 = null; try { s1 = await jrpc(env.X1_RPC, "getSlot", [{ commitment: "finalized" }]); } catch { /* not X1_RPC2's fault */ }
+    let s1 = null; try { s1 = await jrpcOnce(env.X1_RPC, "getSlot", [{ commitment: "finalized" }]); } catch { /* not X1_RPC2's fault */ }
     if (s1 !== null && s1 - s2 > X1_RPC2_MAX_LAG) throw new Error(`${s1 - s2} slots behind X1_RPC (slot ${s2}, limit ${X1_RPC2_MAX_LAG})`);
     x1Rpc2OkAt = Date.now(); x1Rpc2Err = "";
   } catch (e) { x1Rpc2Err = e.message || String(e); }
@@ -232,6 +280,9 @@ async function poll() {
   if (last.severity === "OK") lastOkAt = resultAt;
   if (last.severity === "CRITICAL") criticalAt = resultAt;
   if (last.severity === "UNKNOWN") { if (!unknownSince) unknownSince = resultAt; } else unknownSince = 0;
+  // 6 Dec 2026: why UNKNOWN (rate_limit / timeout / upstream / evidence / other), for the log line and the metrics
+  unknownWhy = last.severity === "UNKNOWN" ? unknownClass(last.reasons || []) : "";
+  if (unknownWhy) unknownTicks[unknownWhy]++;
   if (last.evidenceState === "ok") { evidenceOkAt = resultAt; evidenceBadSince = 0; } else if (!evidenceBadSince) evidenceBadSince = resultAt;
   const v = (x) => (x === undefined ? "-" : x.toString()), ev = last.evidence;
   // tick=<T>: T = sec(resultAt) = vmpx_bridge_last_critical_timestamp of a CRITICAL tick = auto-pause incident crit-<T> (R11-06)
@@ -239,7 +290,7 @@ async function poll() {
     "tasks", JSON.stringify(last.tasks || {}),
     ev ? `crit=${ev.critical.length} unconf=${ev.unconfirmed.length} div=${ev.diverged.length} wait=${ev.waiting} unres=${ev.unresolved} ethDisp=${ev.eth.dispatches}/${ev.eth.dispatches2} ethProc=${ev.eth.processes}/${ev.eth.processes2} x1Disp=${ev.x1.dispatches} x1Proc=${ev.x1.processed} full=${ev.full.running ? "at " + ev.full.next + "/" + ev.full.target : "done " + ev.full.doneAt}` : "-",
     "block", v(last.block), "slot", v(last.slot), "complete", v(last.complete), "delta", v(last.delta), "shortfall_s", v(last.shortfallSeconds),
-    "tick_ms", resultAt - startedAt);
+    "tick_ms", resultAt - startedAt, ...(unknownWhy ? [`unknown_class=${unknownWhy}`] : []));
   // the evidence state of a finished collector is used at once by the next tick; the cache file is written in the
   // background (a hung or failed write is counted and logged, it never touches the result above)
   if (pendingState) { evState = pendingState; saveStateInBackground(pendingState); }
@@ -279,6 +330,11 @@ http.createServer((_, res) => {
     `# TYPE vmpx_bridge_task_timeouts_total counter`, ...Object.entries(taskTimeouts).map(([k, n]) => `vmpx_bridge_task_timeouts_total{task="${k}"} ${n}`),
     `# TYPE vmpx_bridge_task_ok gauge`, ...["mint", "evidence", "balance"].map((k) => `vmpx_bridge_task_ok{task="${k}"} ${(last.tasks || {})[k] === "ok" ? 1 : 0}`),
     ...g("vmpx_bridge_mint_check_ok", (last.tasks || {}).mint === "ok" ? 1 : 0),
+    // 6 Dec 2026: why the result is UNKNOWN now (all 0 when it is not), UNKNOWN ticks by class, RPC retries, log fallbacks
+    `# TYPE vmpx_bridge_unknown_class gauge`, ...Object.keys(unknownTicks).map((c) => `vmpx_bridge_unknown_class{class="${c}"} ${unknownWhy === c ? 1 : 0}`),
+    `# TYPE vmpx_bridge_unknown_ticks_total counter`, ...Object.entries(unknownTicks).map(([c, n]) => `vmpx_bridge_unknown_ticks_total{class="${c}"} ${n}`),
+    `# TYPE vmpx_bridge_rpc_retries_total counter`, ...Object.entries(rpcStats.retries).map(([c, n]) => `vmpx_bridge_rpc_retries_total{class="${c}"} ${n}`),
+    `# TYPE vmpx_bridge_logs_fallback_total counter`, `vmpx_bridge_logs_fallback_total ${rpcStats.logsFallback}`,
   ];
   if (last.evidence) lines.push(...g("vmpx_bridge_evidence_critical", last.evidence.critical.length), ...g("vmpx_bridge_evidence_waiting", last.evidence.waiting),
     ...g("vmpx_bridge_evidence_unresolved", last.evidence.unresolved), ...g("vmpx_bridge_evidence_unconfirmed", last.evidence.unconfirmed.length),
