@@ -14,7 +14,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MINT = "GjSYfUZueEiH7pjP6df1aJimEBzDZKdJbP17akxjCBzj";
 
-function fakeRpc({ deployBlock, mintAuthority = MINT, noSlot = false, slot = 901 }) {
+function fakeRpc({ deployBlock, mintAuthority = MINT, noSlot = false, slot = 901, maxLogRange = 0 }) {
   const now = () => Math.floor(Date.now() / 1000);
   const answer = (method, params) => {
     switch (method) {
@@ -24,7 +24,7 @@ function fakeRpc({ deployBlock, mintAuthority = MINT, noSlot = false, slot = 901
       case "eth_getCode": return parseInt(params[1], 16) >= deployBlock ? "0x6080" : "0x";
       case "eth_getBlockByNumber": return { number: "0x" + (deployBlock + 500).toString(16), timestamp: "0x" + (now() - 60).toString(16) };
       case "eth_blockNumber": return "0x" + (deployBlock + 510).toString(16);
-      case "eth_getLogs": return [];
+      case "eth_getLogs": if (maxLogRange && parseInt(params[0].toBlock, 16) - parseInt(params[0].fromBlock, 16) + 1 > maxLogRange) throw new Error("Block range too large"); return [];
       case "eth_call": return "0x" + "0".repeat(64);
       case "getProgramAccounts": return { context: { slot: 900 }, value: [] };
       case "getBlockTime": return now() - 30;
@@ -41,8 +41,8 @@ function fakeRpc({ deployBlock, mintAuthority = MINT, noSlot = false, slot = 901
   });
 }
 
-async function runMonitor({ fromBlock, deployBlock, seedState, ms = 3500, mintAuthority, stateFile: sf, rpc2NoSlot = false, rpc2Slot = 0, extraEnv = {} }) {
-  const srv = fakeRpc({ deployBlock, mintAuthority });
+async function runMonitor({ fromBlock, deployBlock, seedState, ms = 3500, mintAuthority, stateFile: sf, rpc2NoSlot = false, rpc2Slot = 0, rpc1NoSlot = false, maxLogRange = 0, extraEnv = {} }) {
+  const srv = fakeRpc({ deployBlock, mintAuthority, noSlot: rpc1NoSlot, maxLogRange });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const rpc = `http://127.0.0.1:${srv.address().port}`;
   const srv2 = rpc2NoSlot || rpc2Slot ? fakeRpc({ deployBlock, mintAuthority, noSlot: rpc2NoSlot, slot: rpc2Slot || 901 }) : null;
@@ -90,6 +90,19 @@ test("10 Nov: X1_RPC2 answering with a slot more than 300 behind X1_RPC is unhea
   const { v, out } = await runMonitor({ fromBlock: 1000, deployBlock: 1000, rpc2Slot: 600, extraEnv: { X1_RPC2_WARN_S: "1" } });
   assert.equal(v("vmpx_bridge_severity"), 1, out); assert.ok(v("vmpx_bridge_x1_rpc2_down_seconds") >= 2, out);
   assert.match(out, /WARN tick=\d+ .*X1_RPC2 unhealthy for \d+ s \(301 slots behind X1_RPC \(slot 600, limit 300\)\)/);
+});
+
+test("17 Dec: when X1_RPC gives no slot, X1_RPC2 is not verified: no success is counted, WARN after X1_RPC2_WARN_S", async () => {
+  const { v, out } = await runMonitor({ fromBlock: 1000, deployBlock: 1000, rpc1NoSlot: true, rpc2Slot: 600, extraEnv: { X1_RPC2_WARN_S: "1" } });
+  assert.ok(v("vmpx_bridge_x1_rpc2_down_seconds") >= 2, out);
+  assert.match(out, /X1_RPC2 unhealthy for \d+ s \(not verified: X1_RPC gave no slot to compare with\)/);
+});
+
+test("17 Dec: eth_getLogs ranges follow LOGS_CHUNK (provider caps the range): too big fails, within the cap works", async () => {
+  const big = await runMonitor({ fromBlock: 1000, deployBlock: 1000, maxLogRange: 100, extraEnv: { LOGS_CHUNK: "9000" } });
+  assert.equal(big.v("vmpx_bridge_evidence_ok"), 0, big.out); assert.match(big.out, /Block range too large/);
+  const ok = await runMonitor({ fromBlock: 1000, deployBlock: 1000, maxLogRange: 100, extraEnv: { LOGS_CHUNK: "100" } });
+  assert.equal(ok.v("vmpx_bridge_severity"), 0, ok.out); assert.equal(ok.v("vmpx_bridge_evidence_ok"), 1);
 });
 
 test("a state from another configuration (FROM_BLOCK changed) is discarded and rebuilt", async () => {

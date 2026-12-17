@@ -17,6 +17,7 @@ export const DEFAULTS = {
   divergedForSec: 120, // two log sources disagree for this long
   unreachableForSec: 120, // metrics endpoint failing / unreadable for this long (a monitor restart is not an alarm)
   repeatSec: 3600,     // repeat an active alarm at most this often
+  escalateSec: 21600,  // 17 Dec 2026: an alarm still active after this long is also escalated (server-room bot + Healthchecks)
   eventRepeatSec: 1800,// noisy event kinds (would-pause, config error) at most this often
   maxPerWindow: 10,    // normal messages sent per window
   urgentMaxPerWindow: 20, // urgent messages sent per window (own budget)
@@ -389,8 +390,10 @@ export function step(state, { conds = [], events = [], reasons = {}, notices = [
       }
     } else if (now - a.lastSent >= cfg.repeatSec) {
       a.lastSent = now;
+      const esc = cfg.escalateSec > 0 && now - a.since >= cfg.escalateSec;
+      if (esc) a.escalated = true;
       // a reminder is pointless while the alarm (or the last reminder) still waits in the queue
-      if (!st.queue.some((q) => q.ckey === c.key)) put({ id: `cond:${c.key}:${a.since}:${now}`, ckey: c.key, ck: "repeat", prio: PRIO.INFO, text: `🔴 NADAL: ${c.text} (trwa ${fmtDur(now - a.since)})` });
+      if (!st.queue.some((q) => q.ckey === c.key)) put({ id: `cond:${c.key}:${a.since}:${now}`, ckey: c.key, ck: "repeat", prio: PRIO.INFO, text: `🔴 NADAL: ${c.text} (trwa ${fmtDur(now - a.since)})`, ...(esc ? { esc: "alarm" } : {}) });
     }
   }
   for (const [k, a] of Object.entries(st.active)) {
@@ -401,7 +404,7 @@ export function step(state, { conds = [], events = [], reasons = {}, notices = [
     st.queue = st.queue.filter((q) => !(q.ckey === k && q.ck === "repeat"));
     const queued = st.queue.find((q) => q.ckey === k && q.ck === "alarm");
     if (queued) { queued.text += `\n(już ustąpił, trwał ${dur})`; delete queued.ckey; delete queued.ck; } // one message, not two
-    else put({ id: `cond:${k}:${a.since}:ok`, prio: PRIO.NORMAL, text: `✅ Wróciło do normy: ${a.name || k} (trwało ${dur}).` });
+    else put({ id: `cond:${k}:${a.since}:ok`, prio: PRIO.NORMAL, text: `✅ Wróciło do normy: ${a.name || k} (trwało ${dur}).`, ...(a.escalated ? { esc: "ok" } : {}) });
   }
   if (cursor !== undefined) st.cursor = cursor;
   for (const [id, t] of Object.entries(st.seen)) if (now - t > cfg.seenTtlSec) delete st.seen[id];

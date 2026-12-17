@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Collateral monitor (round E, docs/16-auto-pause-model.md): evidence by message ID (evidence.mjs) for the automatic
 // pause, plus the advisory balance rule (monitor-core.mjs). Prometheus metrics on 127.0.0.1:9465.
-// Env: ETH_RPC, LOGS_RPC (keeps logs back to FROM_BLOCK; default ETH_RPC), ETH_LOGS_RPC2 (an INDEPENDENT provider with
+// Env: ETH_RPC, LOGS_RPC (keeps logs back to FROM_BLOCK; default ETH_RPC; LOGS_CHUNK blocks per eth_getLogs, default 1000), ETH_LOGS_RPC2 (an INDEPENDENT provider with
 //   logs back to FROM_BLOCK: scans the lockbox logs on its own and confirms candidates; without it -> UNKNOWN),
 //   LOCKBOX, TOKEN, ETH_MAILBOX, ETH_DOMAIN (= chain ID), FROM_BLOCK (lockbox deployment block), X1_RPC,
 //   X1_RPC2 (an independent X1 RPC, e.g. a local non-voting node; X1_RPC2_WARN_S, default 600: not answering or more than X1_RPC2_MAX_LAG_SLOTS (300) behind X1_RPC that long -> WARN), X1_MINT, X1_MAILBOX, X1_PROGRAM, X1_DOMAIN,
@@ -76,9 +76,12 @@ const blockOf = (url, tag) => withRetry(async () => {
   return { number: parseInt(b.number, 16), timestamp: parseInt(b.timestamp, 16) };
 }, { ...RETRY, sleep, check, onRetry: (cls) => { rpcStats.retries[cls]++; } });
 const finalizedOf = (url) => blockOf(url, "finalized");
+// 17 Dec 2026: Tenderly (LOGS_RPC) has refused eth_getLogs ranges over 1400 blocks since 15 Dec ("Block range too large"),
+// which kept the monitor UNKNOWN for 57 h. Range per call: LOGS_CHUNK (default 1000, fits both providers in use).
+const LOGS_CHUNK = Math.max(1, Number(env.LOGS_CHUNK || 1000));
 async function logsOf(url, address, topics, from, to) {   // chunked; any error fails the whole read (no partial sets)
   const out = [];
-  for (let f = from; f <= to; f += 9000) { out.push(...await jrpc(url, "eth_getLogs", [{ address, topics, fromBlock: hex(f), toBlock: hex(Math.min(f + 8999, to)) }])); check(); }
+  for (let f = from; f <= to; f += LOGS_CHUNK) { out.push(...await jrpc(url, "eth_getLogs", [{ address, topics, fromBlock: hex(f), toBlock: hex(Math.min(f + LOGS_CHUNK - 1, to)) }])); check(); }
   return out;
 }
 async function programAccountsOf(url, program) {
@@ -254,8 +257,11 @@ async function probeX1Rpc2() {   // 6 Dec 2026: single attempts (jrpcOnce): the 
     const s2 = await jrpcOnce(env.X1_RPC2, "getSlot", [{ commitment: "finalized" }]);
     // 10 Nov 2026: a node that answers with an OLD slot is not a healthy source (a stuck node answered for 3 days,
     // getHealth "ok" included). Compared with X1_RPC; when X1_RPC itself fails here, only the answer is required.
-    let s1 = null; try { s1 = await jrpcOnce(env.X1_RPC, "getSlot", [{ commitment: "finalized" }]); } catch { /* not X1_RPC2's fault */ }
-    if (s1 !== null && s1 - s2 > X1_RPC2_MAX_LAG) throw new Error(`${s1 - s2} slots behind X1_RPC (slot ${s2}, limit ${X1_RPC2_MAX_LAG})`);
+    // 17 Dec 2026: without X1_RPC's slot X1_RPC2 is NOT verified: no success is counted (the unhealthy time keeps running).
+    // Before, an unanswered X1_RPC let a node stuck for 6 days pass as healthy and reset the counter.
+    let s1 = null; try { s1 = await jrpcOnce(env.X1_RPC, "getSlot", [{ commitment: "finalized" }]); } catch { /* handled below */ }
+    if (s1 === null) { if (!x1Rpc2Err) x1Rpc2Err = "not verified: X1_RPC gave no slot to compare with"; return; }
+    if (s1 - s2 > X1_RPC2_MAX_LAG) throw new Error(`${s1 - s2} slots behind X1_RPC (slot ${s2}, limit ${X1_RPC2_MAX_LAG})`);
     x1Rpc2OkAt = Date.now(); x1Rpc2Err = "";
   } catch (e) { x1Rpc2Err = e.message || String(e); }
 }

@@ -32,7 +32,7 @@ import { DEFAULTS, PRIO, parseMetrics, checkMetrics, conditions, pauseEvent, eve
 const env = process.env;
 const cfg = { ...DEFAULTS };
 for (const [k, e] of [["staleSec", "STALE_SEC"], ["unknownSec", "UNKNOWN_SEC"], ["divergedForSec", "DIVERGED_FOR_SEC"], ["unreachableForSec", "UNREACHABLE_FOR_SEC"],
-  ["repeatSec", "REPEAT_SEC"], ["eventRepeatSec", "EVENT_REPEAT_SEC"], ["maxPerWindow", "MAX_PER_WINDOW"], ["urgentMaxPerWindow", "URGENT_MAX_PER_WINDOW"],
+  ["repeatSec", "REPEAT_SEC"], ["escalateSec", "ESCALATE_SEC"], ["eventRepeatSec", "EVENT_REPEAT_SEC"], ["maxPerWindow", "MAX_PER_WINDOW"], ["urgentMaxPerWindow", "URGENT_MAX_PER_WINDOW"],
   ["windowSec", "WINDOW_SEC"], ["queueMax", "QUEUE_MAX"], ["recoverSinceSec", "RECOVER_SINCE_SEC"]]) if (env[e]) cfg[k] = Number(env[e]);
 const LABEL = env.LABEL ?? "most testnet";
 const POLL = Number(env.POLL_SEC || 30) * 1000;
@@ -75,6 +75,44 @@ async function send(text) {
   let j;
   try { j = await r.json(); } catch { throw new SendError(`telegram http ${r.status} non-JSON response`); }
   if (!j || j.ok !== true) throw new SendError(`telegram http ${r.status}${Number.isInteger(j?.error_code) ? ` error ${j.error_code}` : ""}`);
+}
+
+// 17 Dec 2026: escalation channel (optional). An alarm still active after escalateSec (6 h) and its later end also go to
+// the server-room bot (credential "telegram-ops": OPS_TELEGRAM_BOT_TOKEN, OPS_TELEGRAM_CHAT_ID) and to a separate
+// Healthchecks check with e-mail notification (credential "hc-escalation": HC_ESC_URL=https://hc-ping.com/<uuid>):
+// /fail on escalation, plain ping on the end. A missing credential = that path is only logged. Never blocks the queue.
+function optionalKv(name) {
+  if (!env.CREDENTIALS_DIRECTORY) return null;
+  let text; try { text = readFileSync(`${env.CREDENTIALS_DIRECTORY}/${name}`, "utf8"); } catch { return null; }
+  return Object.fromEntries(text.split("\n").map((l) => l.match(/^([A-Z_]+)=(.*)$/)).filter(Boolean).map((m) => [m[1], m[2].trim().replace(/^["']|["']$/g, "")]));
+}
+const OPS = (() => {
+  const kv = optionalKv("telegram-ops"); const tok = kv?.OPS_TELEGRAM_BOT_TOKEN, chat = kv?.OPS_TELEGRAM_CHAT_ID;
+  if (!tok || !chat || !checkToken(tok) || !checkChat(chat)) return null;
+  secrets.push(tok, tok.split(":").slice(1).join(":"));
+  try { return { url: new URL(`${api.base}/bot${tok}/sendMessage`), chat }; } catch { return null; }
+})();
+const HCE = (() => {
+  const u = optionalKv("hc-escalation")?.HC_ESC_URL;
+  if (!u || !/^https:\/\/hc-ping\.com\/[0-9a-f-]{36}$/.test(u)) return null;
+  secrets.push(u); return u;
+})();
+async function escalate(m) {
+  const text = m.text.split("\n")[0];
+  if (OPS) {
+    try {
+      const r = await fetch(OPS.url, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(15000),
+        body: JSON.stringify({ chat_id: OPS.chat, text: `[W7 most] ${m.esc === "alarm" ? "⏫ ESKALACJA (alarm mostu bez reakcji > 6 h)" : "✅ eskalacja zakończona"}: ${text}`.slice(0, 4000), disable_web_page_preview: true }) });
+      const j = await r.json().catch(() => null);
+      log(`escalation ${m.esc} -> server-room bot: ${j?.ok === true ? "ok" : `failed http ${r.status}`}`);
+    } catch (e) { log(`escalation ${m.esc} -> server-room bot: transport error ${errorCode(e)}`); }
+  } else log(`escalation ${m.esc}: server-room bot not configured`);
+  if (HCE) {
+    try {
+      const r = await fetch(m.esc === "alarm" ? `${HCE}/fail` : HCE, { method: "POST", body: text.slice(0, 1000), signal: AbortSignal.timeout(15000) });
+      log(`escalation ${m.esc} -> healthchecks: http ${r.status}`);
+    } catch (e) { log(`escalation ${m.esc} -> healthchecks: transport error ${errorCode(e)}`); }
+  } else log(`escalation ${m.esc}: healthchecks not configured`);
 }
 
 if (process.argv.includes("--test")) {
@@ -246,6 +284,7 @@ async function poll() {
     catch (e) { log(`send failed (${st.queue.length} queued): ${e instanceof SendError ? e.message : `telegram error ${errorCode(e)}`}`); break; }
     markSent(st, m.id, nowSec()); sent++;
     log("sent:", m.text.split("\n")[0].slice(0, 160));
+    if (m.esc) await escalate(m);
   }
   if (sent) {
     try { saveState(st); stateError = undefined; }

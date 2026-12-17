@@ -482,3 +482,15 @@ test("F-01: missing balance metrics (monitor without a balance result / older mo
   }
   assert.ok(checkMetrics(ok({ vmpx_bridge_balance_stale: NaN })).length > 0);
 });
+
+test("17 Dec: a reminder after escalateSec carries esc=alarm, its end carries esc=ok; earlier reminders do not", () => {
+  const cfg = { ...DEFAULTS, repeatSec: 3600, escalateSec: 21600 };
+  let st = newState(T), out;
+  const c = [{ key: "x1rpc2", name: "drugie źródło X1 niezdrowe", forSec: 0, text: "drugie źródło X1 nie odpowiada" }];
+  ({ state: st } = step(st, { conds: c, now: T, cfg }));
+  const flags = [];
+  for (let h = 1; h <= 7; h++) { st.queue = []; ({ state: st } = step(st, { conds: c, now: T + h * 3600, cfg })); flags.push(st.queue.map((q) => q.esc || "-").join()); }
+  assert.deepEqual(flags, ["-", "-", "-", "-", "-", "alarm", "alarm"]);
+  st.queue = []; ({ state: st } = step(st, { conds: [], now: T + 8 * 3600, cfg }));
+  assert.equal(st.queue.length, 1); assert.equal(st.queue[0].esc, "ok"); assert.match(st.queue[0].text, /Wróciło do normy/);
+});
