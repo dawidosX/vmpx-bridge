@@ -98,6 +98,33 @@ const HCE = (() => {
   if (!u || !/^(https:\/\/hc-ping\.com|http:\/\/127\.0\.0\.1:\d+)\/[0-9a-f-]{36}$/.test(u)) return null;
   secrets.push(u); return u;
 })();
+// 19 Dec 2026: two regular pings, both optional and never blocking the queue.
+//   heartbeat: credential "hc-alerts" (HC_ALERTS_URL=https://hc-ping.com/<uuid>), a check of its own. One success ping
+//     after a finished poll, at most every HEARTBEAT_SEC (60 s). A hung or dead process stops pinging; nobody else
+//     watches this service (the main heartbeat watches the monitor only).
+//   keep-alive of the escalation check: a success ping every ESC_KEEPALIVE_SEC (12 h) while no alarm is escalated.
+//     Without it the check, which has a period, went DOWN by itself (false alarm of 19 Dec). A failed ping is retried
+//     on the next poll.
+const hcUrl = (u) => (u && /^(https:\/\/hc-ping\.com|http:\/\/127\.0\.0\.1:\d+)\/[0-9a-f-]{36}$/.test(u) ? (secrets.push(u), u) : null);
+const HCA = hcUrl(optionalKv("hc-alerts")?.HC_ALERTS_URL);
+const HEARTBEAT = Number(env.HEARTBEAT_SEC ?? 60), ESC_KEEPALIVE = Number(env.ESC_KEEPALIVE_SEC ?? 43200);
+let beatAt = 0, keepAt = 0, beatFails = 0;
+async function ping(url, body) {
+  try { const r = await fetch(url, { method: "POST", body, signal: AbortSignal.timeout(10000) }); return r.status === 200 ? "" : `http ${r.status}`; }
+  catch (e) { return `transport error ${errorCode(e)}`; }
+}
+async function regularPings() {
+  const now = nowSec();
+  if (HCA && now - beatAt >= HEARTBEAT) {
+    const err = await ping(HCA, `vmpx-alerts: poll ok, queued ${st.queue.length}`);
+    if (!err) { beatAt = now; beatFails = 0; } else if (beatFails++ % 20 === 0) log(`heartbeat -> healthchecks: ${err}`);   // one line per ~10 min of failures
+  }
+  if (HCE && now - keepAt >= ESC_KEEPALIVE && !Object.values(st.active || {}).some((a) => a.escalated)) {
+    const err = await ping(HCE, "keep-alive: no escalated alarm (vmpx-alerts)");
+    if (!err) keepAt = now;
+    log(`escalation keep-alive -> healthchecks: ${err || "ok"}`);
+  }
+}
 async function escalate(m) {   // returns { ops, hc }: true = delivered, false = failed, null = not configured
   const text = m.text.split("\n")[0]; const res = { ops: null, hc: null };
   if (OPS) {
@@ -315,7 +342,9 @@ log(`vmpx-alerts start: label "${LABEL}", poll ${POLL / 1000}s, balances ${watch
 let stop = false;
 process.on("SIGTERM", () => { stop = true; });
 while (!stop) {
-  try { await poll(); } catch (e) { log(`poll error: ${errorCode(e)} ${String(e?.message).slice(0, 200)}`); } // log() redacts the token
+  let polled = true;
+  try { await poll(); } catch (e) { polled = false; log(`poll error: ${errorCode(e)} ${String(e?.message).slice(0, 200)}`); } // log() redacts the token
+  if (polled) await regularPings();
   if (env.ONCE) process.exit(0);
   await new Promise((r) => setTimeout(r, POLL));
 }

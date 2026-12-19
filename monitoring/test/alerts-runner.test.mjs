@@ -14,6 +14,7 @@ const ALERTS = join(dirname(fileURLToPath(import.meta.url)), "../src/alerts.mjs"
 const TOKEN = "987654321:ZZsecretTOKENpartXXyyWWvvUUttSSrrQQpp";
 const SECRET = TOKEN.split(":")[1];
 const HC_UUID = "11111111-2222-3333-4444-555555555555";
+const HB_UUID = "99999999-8888-7777-6666-555555555555";
 const now = () => Math.floor(Date.now() / 1000);
 const iso = (t, ms = "") => new Date(t * 1000).toISOString().replace(/\.\d+Z$/, `${ms}Z`);
 
@@ -50,6 +51,7 @@ before(async () => {
     req.on("data", (d) => { body += d; });
     req.on("end", () => {
       if (req.url === "/metrics") { res.writeHead(srv.metrics.status, { "content-type": "text/plain" }).end(srv.metrics.body); return; }
+      if (req.url.startsWith(`/${HB_UUID}`)) { (srv.hb ||= []).push(body); res.writeHead(srv.hbStatus || 200).end("OK"); return; }
       if (req.url.startsWith(`/${HC_UUID}`)) { srv.hc.push(req.url.slice(HC_UUID.length + 1) || "/"); res.writeHead(srv.hcStatus || 200).end("OK"); return; }
       if (req.url !== `/bot${TOKEN}/sendMessage`) { res.writeHead(404).end(); return; }
       if (srv.tg === "html") { res.writeHead(200, { "content-type": "text/html" }).end("<html>oops</html>"); return; }
@@ -323,4 +325,36 @@ test("--test-escalation: one test message through the real escalation path; exit
   srv.hc = []; srv.hcStatus = 500; r = await run(); take();
   assert.equal(r.code, 1, r.out); assert.match(r.out, /FAILED or not configured/);
   srv.hcStatus = 200;
+});
+
+test("heartbeat to its own check after a finished poll; escalation keep-alive only while no alarm is escalated", async () => {
+  const c = setup("pings"); srv.hc = []; srv.hb = []; srv.hcStatus = 200; srv.hbStatus = 200; take();
+  const cred = join(c.d, "cred"); mkdirSync(cred);
+  srv.metrics = { status: 200, body: okMetrics() }; c.write(journal([])); c.seed(now() - 60);
+  const run = (extra = {}) => runAlerts(c, { extra: { CREDENTIALS_DIRECTORY: cred, ...extra } });
+  // nothing configured: no ping anywhere
+  let r = await run(); assert.equal(r.code, 0, r.out); assert.deepEqual(srv.hb, []); assert.deepEqual(srv.hc, []);
+  // an empty or malformed value = not configured (the placeholder file installed before the owner adds the URL)
+  writeFileSync(join(cred, "hc-alerts"), "HC_ALERTS_URL=\n", { mode: 0o600 });
+  r = await run(); assert.equal(r.code, 0, r.out); assert.deepEqual(srv.hb, []);
+  writeFileSync(join(cred, "hc-alerts"), `HC_ALERTS_URL=http://127.0.0.1:${port}/${HB_UUID}\n`, { mode: 0o600 });
+  writeFileSync(join(cred, "hc-escalation"), `HC_ESC_URL=http://127.0.0.1:${port}/${HC_UUID}\n`, { mode: 0o600 });
+  r = await run(); assert.equal(r.code, 0, r.out);
+  assert.equal(srv.hb.length, 1); assert.match(srv.hb[0], /poll ok/); assert.deepEqual(srv.hc, ["/"]); assert.match(r.out, /escalation keep-alive -> healthchecks: ok/);
+  assert.ok(!r.out.includes(HB_UUID) && !r.out.includes(HC_UUID), "check URL in output"); assert.deepEqual(take(), []);
+  // Healthchecks down: logged as a code, the poll still ends normally
+  srv.hb = []; srv.hc = []; srv.hbStatus = 500; srv.hcStatus = 500;
+  r = await run(); assert.equal(r.code, 0, r.out); assert.match(r.out, /heartbeat -> healthchecks: http 500/); assert.match(r.out, /keep-alive -> healthchecks: http 500/);
+  srv.hbStatus = 200; srv.hcStatus = 200;
+  // an escalated alarm: /fail goes out, the keep-alive (a success ping) must not follow it; the heartbeat still does
+  srv.hb = []; srv.hc = []; take();
+  srv.metrics = { status: 200, body: okMetrics({ vmpx_bridge_severity: 2, vmpx_bridge_evidence_critical: 1 }) };
+  r = await run({ ESCALATE_SEC: "1", REPEAT_SEC: "1" }); assert.equal(r.code, 0, r.out);
+  await new Promise((x) => setTimeout(x, 2100));
+  r = await run({ ESCALATE_SEC: "1", REPEAT_SEC: "1" }); assert.equal(r.code, 0, r.out);
+  assert.ok(Object.values(readState(c).active).some((a) => a.escalated), r.out);
+  srv.hc = []; srv.hb = [];
+  r = await run({ ESCALATE_SEC: "1", REPEAT_SEC: "3600" }); assert.equal(r.code, 0, r.out);
+  assert.ok(!srv.hc.includes("/"), `keep-alive sent during an escalation: ${srv.hc}`); assert.equal(srv.hb.length, 1);
+  take();
 });
